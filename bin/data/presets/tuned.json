@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "seed": null,
+  "waves": {
+    "wrap": 0.5,
+    "latitudeDegrees": 0,
+    "longitudeDegrees": 0,
+    "bend": 0.015,
+    "speed": 100,
+    "noise": "displacement",
+    "segments": 512
+  },
+  "mesh": {
+    "lines": "latitude",
+    "pulseOpacity": true,
+    "zoom": 1
+  },
+  "traces": {
+    "enabled": true,
+    "opacity": 155,
+    "strength": 4,
+    "halfLife": 1.5
+  },
+  "movie": {
+    "seconds": 30,
+    "width": 2880,
+    "height": 2160,
+    "fps": 60
+  }
+}

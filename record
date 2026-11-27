@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+"""Render a timed Nebokukuevsk movie with its Pure Data soundtrack."""
+
+import argparse
+from datetime import datetime
+import fcntl
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import wave
+
+
+ROOT = Path(__file__).resolve().parent
+APP = ROOT / "bin/nebokukuevsk.app/Contents/MacOS/nebokukuevsk"
+PRESETS = ROOT / "bin/data/presets"
+TAKES = PRESETS / "takes"
+RECORDINGS = ROOT / "bin/recordings"
+PLUGDATA = Path("/Applications/plugdata.app/Contents/MacOS/plugdata")
+FFMPEG = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error"]
+
+
+def render_video(work, preset_file, movie):
+    width, height, fps, seconds = (movie[key] for key in ("width", "height", "fps", "seconds"))
+    print(f"Rendering {width} x {height} at {fps} fps and saving Pd controls...", flush=True)
+    command = FFMPEG + [
+        "-f", "image2pipe", "-framerate", str(fps), "-c:v", "ppm", "-i", "pipe:0",
+        "-c:v", "libx264", "-crf", "17", "-pix_fmt", "yuv420p", str(work / "video.mp4"),
+    ]
+    with subprocess.Popen(command, stdin=subprocess.PIPE) as encoder:
+        fd = encoder.stdin.fileno()
+        try:
+            subprocess.run(
+                [APP, "--preset", preset_file, "--render", str(seconds * fps), f"/dev/fd/{fd}", work / "controls.txt"],
+                cwd=APP.parent, pass_fds=(fd,), check=True,
+            )
+        finally:
+            encoder.stdin.close()
+        if encoder.wait():
+            raise RuntimeError("FFmpeg failed to encode the video.")
+    # Closing a window early must never publish a short take as complete.
+    with (work / "controls.txt").open() as controls:
+        if sum(1 for _ in controls) != seconds * 60 + 1:
+            raise RuntimeError("Visual render ended early.")
+
+
+def render_sound(work, seconds):
+    print(f"Recording Pd soundtrack ({seconds} s)...", flush=True)
+    for name in ("record.pd", "voice.pd"):
+        shutil.copyfile(ROOT / "sound" / name, work / name)
+    audio = work / "audio.wav"
+    player = subprocess.Popen([PLUGDATA, work / "record.pd"])
+    try:
+        deadline = time.monotonic() + seconds + 30
+        while time.monotonic() < deadline:
+            if audio.exists():
+                try:
+                    with wave.open(str(audio), "rb") as wav:
+                        needed = seconds * wav.getframerate()
+                        # writesf~ adds less than 25 ms at the end. Reject placeholder headers.
+                        if wav.getnchannels() == 2 and needed <= wav.getnframes() <= needed + wav.getframerate() // 40:
+                            wav.setpos(needed - 1)
+                            if len(wav.readframes(1)) == 2 * wav.getsampwidth():
+                                return
+                except (EOFError, wave.Error):
+                    pass  # writesf~ finalizes the WAV header after its stop message.
+            if player.poll() not in (None, 0):
+                raise RuntimeError("plugdata exited before the soundtrack was written.")
+            time.sleep(0.1)
+        raise RuntimeError("Timed out waiting for plugdata to finish its stereo WAV. Check its DSP/audio device.")
+    finally:
+        if player.poll() is None:
+            player.terminate()
+            try:
+                player.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                player.kill()
+                player.wait()
+
+
+def resolve_preset(path):
+    cmd = [APP, "--print-preset"]
+    if path is not None:
+        cmd += ["--preset", path.expanduser().resolve()]
+    return json.loads(subprocess.check_output(cmd, text=True))
+
+
+def export_movie(preset, output):
+    if output.exists():
+        raise RuntimeError(f"Output already exists: {output}")
+    movie_settings = preset["movie"]
+    seconds = movie_settings["seconds"]
+    if seconds * movie_settings["fps"] > 2**31 - 1:
+        raise RuntimeError("Duration exceeds renderer frame limit")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".nebokukuevsk-", dir=output.parent) as scratch:
+        work = Path(scratch)
+        # Render and tag from one immutable snapshot, even if S is pressed mid-take.
+        payload = json.dumps(preset, separators=(",", ":"), allow_nan=False)
+        preset_file = work / "preset.json"
+        preset_file.write_text(payload, encoding="utf-8")
+        render_video(work, preset_file, movie_settings)
+        render_sound(work, seconds)
+        movie = work / "movie.mp4"
+        subprocess.run(FFMPEG + [
+            "-i", str(work / "video.mp4"), "-i", str(work / "audio.wav"),
+            "-map", "0:v:0", "-map", "1:a:0", "-t", str(seconds),
+            "-c:v", "copy", "-c:a", "aac", "-b:a", "320k",
+            "-metadata", f"nebokukuevsk_preset={payload}",
+            "-movflags", "+faststart+use_metadata_tags", str(movie),
+        ], check=True)
+        os.link(movie, output)
+    print(output)
+
+
+def import_legacy_save():
+    legacy = PRESETS / "saved.json"
+    snapshot = TAKES / "take-0000-legacy.json"
+    if snapshot.exists() or not legacy.is_file():
+        return
+    with tempfile.NamedTemporaryFile(dir=TAKES) as temp, legacy.open("rb") as source:
+        shutil.copyfileobj(source, temp)
+        temp.flush()
+        try:
+            os.link(temp.name, snapshot)
+        except FileExistsError:
+            pass
+
+
+def pending_takes():
+    return sorted(path for path in TAKES.glob("take-*.json")
+                  if path.is_file() and not path.with_suffix(".done").exists())
+
+
+def export_queue():
+    with (TAKES / ".export.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("Another recorder is exporting this queue.") from None
+        batch = pending_takes()
+        if batch:
+            build_renderer()
+        while batch:
+            for path in batch:
+                print(f"Queued export: {path.name}", flush=True)
+                preset = resolve_preset(path)
+                output = RECORDINGS / (path.stem + ".mp4")
+                if output.exists():
+                    # A stop between publishing the MP4 and marking the take can leave both.
+                    tag = subprocess.check_output([
+                        "ffprobe", "-v", "error", "-show_entries", "format_tags=nebokukuevsk_preset",
+                        "-of", "default=nw=1:nk=1", output,
+                    ], text=True)
+                    if not tag.strip() or json.loads(tag) != preset:
+                        raise RuntimeError(f"Output belongs to a different preset: {output}")
+                else:
+                    export_movie(preset, output)
+                path.with_suffix(".done").touch()
+            batch = pending_takes()
+        print("Export queue empty.")
+
+
+def build_renderer():
+    if not PLUGDATA.is_file() or not shutil.which("ffmpeg"):
+        raise RuntimeError("Install plugdata in /Applications and put ffmpeg on PATH.")
+    subprocess.run(["make", "-s", f"-j{os.cpu_count() or 1}", "Release", "APPNAME=nebokukuevsk"],
+                   cwd=ROOT, check=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--queue", action="store_true", help="export all pending takes in save order")
+    mode.add_argument("--list-queue", action="store_true", help="list pending takes")
+    mode.add_argument("--preset", type=Path, help="JSON preset (default: latest save, then tuned)")
+    parser.add_argument("seconds", nargs="?", type=int, help="override single movie duration in whole seconds")
+    parser.add_argument("-o", "--output", type=Path, help="destination for a single MP4")
+    args = parser.parse_args()
+    if args.queue or args.list_queue:
+        if args.seconds is not None or args.output:
+            parser.error("Queue exports use each take's saved duration and filename")
+        TAKES.mkdir(parents=True, exist_ok=True)
+        import_legacy_save()
+        if args.list_queue:
+            takes = pending_takes()
+            for path in takes:
+                print(path.name)
+            print(f"{len(takes)} pending")
+        else:
+            export_queue()
+        return
+    if args.seconds is not None and args.seconds <= 0:
+        parser.error("duration must be a positive whole number")
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    output = args.output or RECORDINGS / f"nebokukuevsk-{stamp}.mp4"
+    output = output.expanduser().absolute()
+    if output.exists():
+        parser.error(f"output already exists: {output}")
+    build_renderer()
+    preset = resolve_preset(args.preset)
+    if args.seconds is not None:
+        preset["movie"]["seconds"] = args.seconds
+    export_movie(preset, output)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
+        sys.exit(str(error))
+    except KeyboardInterrupt:
+        sys.exit(130)

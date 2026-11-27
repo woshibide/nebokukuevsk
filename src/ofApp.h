@@ -9,73 +9,63 @@
  *
  */
 
-
 #pragma once
 
-#include "ofMain.h"
-#include "ofxAssimpModelLoader.h"
+#include "Preset.h"
 #include "ofxNetwork.h"
+#include <fstream>
 
-class ofApp : public ofBaseApp
-{
+struct MovieExport {
+    int frames = 0;
+    std::filesystem::path pixels, controls;
+};
 
+class ofApp : public ofBaseApp {
 public:
-	void setup();
-	void update();
-	void draw();
+    explicit ofApp(Preset settings, MovieExport movie = {});
+    void setup() override;
+    void update() override;
+    void draw() override;
+    void keyPressed(ofKeyEventArgs & event) override;
 
-	void keyPressed(int key);
-	void keyReleased(int key);
-	void mouseMoved(int x, int y);
-	void mouseDragged(int x, int y, int button);
-	void mousePressed(int x, int y, int button);
-	void mouseReleased(int x, int y, int button);
-	void mouseEntered(int x, int y);
-	void mouseExited(int x, int y);
-	void windowResized(int w, int h);
-	void dragEvent(ofDragInfo dragInfo);
-	void gotMessage(ofMessage msg);
+private:
+    void advance(float now, bool sendControls);
+    void updateMesh(float now, float height);
+    void drawScene();
+    void drawControlStatus() const;
+    void updateTransition(float now);
+    void sendToPureData(float now);
+    float smoothRemapper(float low, float high) const;
 
-	// utilities
-	float smoothRemapper(float outputMin, float outputMax);
-	float smoothStep(float x);
+    Preset preset;
+    WaveMesh waveMesh;
+    MovieExport movie;
+    ofFbo renderTarget;
+    ofPixels renderPixels;
+    std::ofstream frames, controls;
+    int movieFrame = 0;
+    std::string saveNotice;
+    float statusUntil = 0;
+    ofEasyCam cam;
+    glm::vec3 modelPosition{};
+    float modelScale = 1, camDis = 1500;
+    int targetCamDis = 1500;
 
-	// shape params
-	float violence;
-	float amplitude;
-	float opacity;
-	float speedDampen;
+    float lastChangeTime = 0, opacity = 0;
+    struct Heartbeat {
+        float interval = 1.5f;
+        float offset = 1.10f;
+        float amplitude = 0.75f;
+        float frequency = 0.80f;
+        float phase = 30.0f;
+    };
+    Heartbeat heartbeat{2.0f}, startBeat, targetBeat;
+    float currentViolence = 5, currentAmplitude = 5, currentSpread = 5;
+    float targetViolence = 5, targetAmplitude = 5, targetSpread = 5;
 
-	// easing out
-	float easeAmount;
-	float currentTime;
-	float changeInterval;
+    bool isTransitioning = false;
+    float transitionStart = 0, transitionDuration = 1;
 
-	float timeSinceChange;
-	float normalizedTime;
-	float easedTime;
-
-	// transitions
-	bool isTransitioning;
-	float transitionStart;
-	float transitionDuration;
-	float startChangeInterval, startHbOffset, startHbAmp, startHbFreq, startHbPhase;
-	float targetChangeInterval, targetHbOffset, targetHbAmp, targetHbFreq, targetHbPhase;
-
-	// this is our model we'll draw
-	ofxAssimpModelLoader model;
-	void drawWithMesh();
-	ofEasyCam cam;
-	float camDis;
-
-	// network params
-	// pure data
-	ofxUDPManager udpConnection;
-	ofTrueTypeFont mono;
-	ofTrueTypeFont monosm;
-	vector<glm::vec3> stroke;
-
-	// raspberry pi
-	ofxUDPManager udpReceiver;
-	char udpMessage[1024];
+    int messageCounter = 0;
+    ofxUDPManager udpConnection, udpReceiver;
 };

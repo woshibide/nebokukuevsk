@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+project=$(cd "$(dirname "$0")" && pwd)
+(
+    cd "$project"
+    sdk=${OF_ROOT:-../of_v0.12.1_osx_release}
+    if [ ! -f "$sdk/libs/openFrameworks/ofMain.h" ]; then
+        echo "Install openFrameworks 0.12.1 beside the project or set OF_ROOT to its directory." >&2
+        exit 1
+    fi
+    make -s -j"$(sysctl -n hw.ncpu)" Debug APPNAME=nebokukuevsk
+)
+exec "$project/bin/nebokukuevsk_debug.app/Contents/MacOS/nebokukuevsk_debug" --windowed "$@"
